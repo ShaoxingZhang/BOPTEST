@@ -1,0 +1,795 @@
+from pathlib import Path
+import time
+import requests
+import numpy as np
+import pandas as pd
+
+import train_complex_air_ppo_sat_chw as base
+
+
+# ============================================================
+# 9-2: No HVAC / free-floating baseline, 14 days
+#
+# Testcase:
+#   multizone_office_simple_hydronic
+#
+# Purpose:
+#   Run the building with HVAC explicitly disabled.
+#   Use official output keys:
+#       structure_reaTZonNz_y
+#       structure_reaTZonSz_y
+#       heating_cooling_* power outputs
+#       ventilation_* fan power outputs
+#
+# No warmup:
+#   WARMUP_PERIOD_S = 0
+# ============================================================
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+API_URL = "http://127.0.0.1:8000"
+TESTCASE_NAME = "multizone_office_simple_hydronic"
+
+START_TIME_S = 18338400
+WARMUP_PERIOD_S = 0
+
+STEP = 900
+N_DAYS = 14
+N_STEPS = N_DAYS * 24 * 4
+
+OUT_DETAIL = SCRIPT_DIR / "simple_hydronic_9_2_no_hvac_14days_official_detail.csv"
+OUT_SUMMARY = SCRIPT_DIR / "simple_hydronic_9_2_no_hvac_14days_official_summary.csv"
+OUT_DAILY = SCRIPT_DIR / "simple_hydronic_9_2_no_hvac_14days_official_daily.csv"
+OUT_INPUT_CHECK = SCRIPT_DIR / "simple_hydronic_9_2_no_hvac_14days_input_check.csv"
+
+
+# ============================================================
+# Comfort evaluation
+# ============================================================
+OCC_LOWER_C = 20.0
+OCC_UPPER_C = 26.0
+
+UNOCC_LOWER_C = 18.0
+UNOCC_UPPER_C = 30.0
+
+
+# ============================================================
+# Official output keys
+# ============================================================
+ZONE_NZ_KEY = "structure_reaTZonNz_y"
+ZONE_SZ_KEY = "structure_reaTZonSz_y"
+
+COOLING_POWER_KEYS = [
+    "heating_cooling_reaPProCoo_y",
+    "heating_cooling_reaPPumProCoo_y",
+    "heating_cooling_reaPFcuNz_y",
+    "heating_cooling_reaPFcuSz_y",
+    "heating_cooling_reaPPumAhuCooNz_y",
+    "heating_cooling_reaPPumAhuCooSz_y",
+    "heating_cooling_reaPPumEmiCooNz_y",
+    "heating_cooling_reaPPumEmiCooSz_y",
+]
+
+HEATING_POWER_KEYS = [
+    "heating_cooling_reaPProHea_y",
+    "heating_cooling_reaPPumProHea_y",
+    "heating_cooling_reaPPumAhuHeaNz_y",
+    "heating_cooling_reaPPumAhuHeaSz_y",
+    "heating_cooling_reaPPumEmiHeaNz_y",
+    "heating_cooling_reaPPumEmiHeaSz_y",
+]
+
+FAN_POWER_KEYS = [
+    "ventilation_reaPAhuSupNz_y",
+    "ventilation_reaPAhuSupSz_y",
+    "ventilation_reaPAhuRetNz_y",
+    "ventilation_reaPAhuRetSz_y",
+]
+
+ALL_POWER_KEYS = COOLING_POWER_KEYS + HEATING_POWER_KEYS + FAN_POWER_KEYS
+
+TEMP_OUTPUT_KEYS = [
+    "heating_cooling_reaTSupProCoo_y",
+    "heating_cooling_reaTRetProCoo_y",
+    "heating_cooling_reaTSupAhuCooNz_y",
+    "heating_cooling_reaTSupAhuCooSz_y",
+    "heating_cooling_reaTSupEmiCooNz_y",
+    "heating_cooling_reaTSupEmiCooSz_y",
+    "ventilation_reaTSupAhuNz_y",
+    "ventilation_reaTSupAhuSz_y",
+    "ventilation_reaTRetAhuNz_y",
+    "ventilation_reaTRetAhuSz_y",
+]
+
+
+# ============================================================
+# Input keys for no-HVAC override
+# ============================================================
+TZMAX_NZ = "bms_oveTZonSetMaxNz_u"
+TZMAX_SZ = "bms_oveTZonSetMaxSz_u"
+TZMIN_NZ = "bms_oveTZonSetMinNz_u"
+TZMIN_SZ = "bms_oveTZonSetMinSz_u"
+
+TPRO_COO = "bms_oveTProCoo_u"
+TPRO_HEA = "bms_oveTProHea_u"
+
+TSUP_AHU_COO_NZ = "bms_oveTSupAhuCooNz_u"
+TSUP_AHU_COO_SZ = "bms_oveTSupAhuCooSz_u"
+TSUP_EMI_COO_NZ = "bms_oveTSupEmiCooNz_u"
+TSUP_EMI_COO_SZ = "bms_oveTSupEmiCooSz_u"
+
+TSUP_AHU_HEA_NZ = "bms_oveTSupAhuHeaNz_u"
+TSUP_AHU_HEA_SZ = "bms_oveTSupAhuHeaSz_u"
+TSUP_EMI_HEA_NZ = "bms_oveTSupEmiHeaNz_u"
+TSUP_EMI_HEA_SZ = "bms_oveTSupEmiHeaSz_u"
+
+TSUP_AHU_NZ = "bms_oveTSupAhuNz_u"
+TSUP_AHU_SZ = "bms_oveTSupAhuSz_u"
+
+BYPASS_NZ = "bms_oveByPassNz_u"
+BYPASS_SZ = "bms_oveByPassSz_u"
+
+# All operation signals to be forced off.
+HVAC_OFF_U_KEYS = [
+    # AHU cooling / heating pump activation setpoints
+    "bms_ovePrfAhuCooNz_u",
+    "bms_ovePrfAhuCooSz_u",
+    "bms_ovePrfAhuHeaNz_u",
+    "bms_ovePrfAhuHeaSz_u",
+
+    # AHU fans
+    "bms_ovePrfAhuSupNz_u",
+    "bms_ovePrfAhuSupSz_u",
+    "bms_ovePrfAhuRetNz_u",
+    "bms_ovePrfAhuRetSz_u",
+
+    # Emission cooling / heating pump activation setpoints
+    "bms_ovePrfEmiCooNz_u",
+    "bms_ovePrfEmiCooSz_u",
+    "bms_ovePrfEmiHeaNz_u",
+    "bms_ovePrfEmiHeaSz_u",
+
+    # Production system pump activation setpoints
+    "bms_ovePrfProCoo_u",
+    "bms_ovePrfProHea_u",
+
+    # Cooling / heating mixing valves
+    "bms_oveValPosAhuCooNz_u",
+    "bms_oveValPosAhuCooSz_u",
+    "bms_oveValPosAhuHeaNz_u",
+    "bms_oveValPosAhuHeaSz_u",
+    "bms_oveValPosEmiCooNz_u",
+    "bms_oveValPosEmiCooSz_u",
+    "bms_oveValPosEmiHeaNz_u",
+    "bms_oveValPosEmiHeaSz_u",
+
+    # Recovery bypass
+    BYPASS_NZ,
+    BYPASS_SZ,
+]
+
+ALL_CONTROL_U_KEYS = [
+    TZMAX_NZ,
+    TZMAX_SZ,
+    TZMIN_NZ,
+    TZMIN_SZ,
+    TPRO_COO,
+    TPRO_HEA,
+    TSUP_AHU_COO_NZ,
+    TSUP_AHU_COO_SZ,
+    TSUP_EMI_COO_NZ,
+    TSUP_EMI_COO_SZ,
+    TSUP_AHU_HEA_NZ,
+    TSUP_AHU_HEA_SZ,
+    TSUP_EMI_HEA_NZ,
+    TSUP_EMI_HEA_SZ,
+    TSUP_AHU_NZ,
+    TSUP_AHU_SZ,
+] + HVAC_OFF_U_KEYS
+
+
+# ============================================================
+# Basic helpers
+# ============================================================
+def c_to_k(c):
+    return float(c) + 273.15
+
+
+def k_to_c(k):
+    if pd.isna(k):
+        return np.nan
+    return float(k) - 273.15
+
+
+def activate_key(u_key):
+    if not u_key.endswith("_u"):
+        raise ValueError(f"Input key does not end with _u: {u_key}")
+    return u_key[:-2] + "_activate"
+
+
+def add_override(payload, u_key, value):
+    payload[activate_key(u_key)] = 1
+    payload[u_key] = value
+
+
+def add_temp_override(payload, u_key, temp_c):
+    add_override(payload, u_key, c_to_k(temp_c))
+
+
+def safe_get(payload, key, default=np.nan):
+    try:
+        return payload.get(key, default)
+    except Exception:
+        return default
+
+
+def unwrap_payload(resp_json):
+    if isinstance(resp_json, dict):
+        if "payload" in resp_json:
+            return resp_json["payload"]
+        if "result" in resp_json:
+            return resp_json["result"]
+    return resp_json
+
+
+def request_json(method, path, json_body=None, timeout=300):
+    url = f"{API_URL}{path}"
+
+    if method.lower() == "get":
+        r = requests.get(url, timeout=timeout)
+    elif method.lower() == "post":
+        r = requests.post(url, json=json_body, timeout=timeout)
+    elif method.lower() == "put":
+        r = requests.put(url, json=json_body, timeout=timeout)
+    else:
+        raise ValueError(method)
+
+    r.raise_for_status()
+
+    try:
+        return r.json()
+    except Exception:
+        return {}
+
+
+def select_testcase(max_retries=1):
+    for i in range(1, max_retries + 1):
+        try:
+            print(f"Selecting testcase {TESTCASE_NAME}, attempt {i}/{max_retries}")
+            data = request_json(
+                "post",
+                f"/testcases/{TESTCASE_NAME}/select",
+                timeout=900,
+            )
+            payload = unwrap_payload(data)
+
+            if isinstance(payload, dict) and "testid" in payload:
+                return payload["testid"]
+            if isinstance(data, dict) and "testid" in data:
+                return data["testid"]
+            if isinstance(payload, str):
+                return payload
+
+            raise RuntimeError(f"Cannot parse testid: {data}")
+
+        except Exception as e:
+            print("[WARN] select failed:", e)
+            time.sleep(5)
+
+    raise RuntimeError("Failed to select testcase")
+
+
+def set_step(testid):
+    for method in ["put", "post"]:
+        try:
+            request_json(method, f"/step/{testid}", {"step": STEP}, timeout=120)
+            print("Step set to", STEP)
+            return
+        except Exception as e:
+            print(f"[WARN] {method} /step failed:", e)
+
+    raise RuntimeError("Failed to set step")
+
+
+def initialize_case(testid):
+    body = {
+        "start_time": START_TIME_S,
+        "warmup_period": WARMUP_PERIOD_S,
+    }
+
+    for method in ["put", "post"]:
+        try:
+            data = request_json(method, f"/initialize/{testid}", body, timeout=300)
+            payload = unwrap_payload(data)
+
+            if isinstance(payload, dict) and "time" in payload:
+                return payload
+            if isinstance(data, dict) and "time" in data:
+                return data
+
+        except Exception as e:
+            last_error = e
+            print(f"[WARN] initialize {method} failed:", e)
+
+    raise RuntimeError(f"Failed to initialize: {last_error}")
+
+
+def advance_case(testid, control_payload):
+    data = request_json(
+        "post",
+        f"/advance/{testid}",
+        control_payload,
+        timeout=300,
+    )
+
+    payload = unwrap_payload(data)
+
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"Cannot parse advance payload: {data}")
+
+    return payload
+
+
+def get_inputs_metadata(testid):
+    for path in [f"/inputs/{testid}", f"/inputs/{testid}/"]:
+        try:
+            data = request_json("get", path, timeout=120)
+            payload = unwrap_payload(data)
+            if isinstance(payload, dict):
+                return payload
+        except Exception as e:
+            print("[WARN] input metadata query failed:", path, e)
+    return {}
+
+
+def filter_payload_by_inputs(control_payload, inputs_meta):
+    if not inputs_meta:
+        return control_payload, []
+
+    filtered = {}
+    missing = []
+
+    for k, v in control_payload.items():
+        if k in inputs_meta:
+            filtered[k] = v
+        else:
+            missing.append(k)
+
+    return filtered, missing
+
+
+def check_input_keys(inputs_meta):
+    rows = []
+
+    for u_key in ALL_CONTROL_U_KEYS:
+        a_key = activate_key(u_key)
+        rows.append({
+            "u_key": u_key,
+            "activate_key": a_key,
+            "u_key_exists": int(u_key in inputs_meta),
+            "activate_key_exists": int(a_key in inputs_meta),
+            "u_meta": str(inputs_meta.get(u_key, ""))[:300],
+            "activate_meta": str(inputs_meta.get(a_key, ""))[:300],
+        })
+
+    df = pd.DataFrame(rows)
+    df.to_csv(OUT_INPUT_CHECK, index=False, encoding="utf-8-sig")
+    return df
+
+
+# ============================================================
+# Occupancy and comfort
+# ============================================================
+def is_occupied_simple_hydronic(time_s):
+    """
+    Same approximate schedule used in previous tests:
+    weekday occupied 07:00-19:00.
+    base.get_day_of_week: 0=Mon, ..., 6=Sun.
+    """
+    hour = base.get_hour_of_day(time_s)
+    dow = base.get_day_of_week(time_s)
+
+    return bool(dow in [0, 1, 2, 3, 4] and 7.0 <= hour < 19.0)
+
+
+def get_comfort_bounds(time_s):
+    if is_occupied_simple_hydronic(time_s):
+        return OCC_LOWER_C, OCC_UPPER_C
+    return UNOCC_LOWER_C, UNOCC_UPPER_C
+
+
+# ============================================================
+# No-HVAC payload
+# ============================================================
+def build_no_hvac_payload():
+    payload = {}
+
+    # Force all operation signals off.
+    for k in HVAC_OFF_U_KEYS:
+        add_override(payload, k, 0.0)
+
+    # Relax cooling upper bounds to 30 C.
+    add_temp_override(payload, TZMAX_NZ, 30.0)
+    add_temp_override(payload, TZMAX_SZ, 30.0)
+
+    # Relax heating lower bounds.
+    # NZ minimum allowed in docs is 15 C; SZ minimum allowed is 10 C.
+    add_temp_override(payload, TZMIN_NZ, 15.0)
+    add_temp_override(payload, TZMIN_SZ, 10.0)
+
+    # Non-aggressive supply temperature setpoints.
+    # Since fans/pumps/valves are off, these should not actively condition.
+    add_temp_override(payload, TPRO_COO, 20.0)
+    add_temp_override(payload, TPRO_HEA, 20.0)
+
+    add_temp_override(payload, TSUP_AHU_COO_NZ, 20.0)
+    add_temp_override(payload, TSUP_AHU_COO_SZ, 20.0)
+    add_temp_override(payload, TSUP_EMI_COO_NZ, 20.0)
+    add_temp_override(payload, TSUP_EMI_COO_SZ, 20.0)
+
+    add_temp_override(payload, TSUP_AHU_HEA_NZ, 20.0)
+    add_temp_override(payload, TSUP_AHU_HEA_SZ, 20.0)
+    add_temp_override(payload, TSUP_EMI_HEA_NZ, 20.0)
+    add_temp_override(payload, TSUP_EMI_HEA_SZ, 20.0)
+
+    # AHU air supply temperature setpoint in allowed range.
+    add_temp_override(payload, TSUP_AHU_NZ, 25.0)
+    add_temp_override(payload, TSUP_AHU_SZ, 25.0)
+
+    return payload
+
+
+# ============================================================
+# Extraction
+# ============================================================
+def get_power_sum(payload, keys):
+    return sum(float(safe_get(payload, k, 0.0)) for k in keys)
+
+
+def extract_row(payload, step_i):
+    time_s = float(payload["time"])
+    hour = base.get_hour_of_day(time_s)
+    dow = base.get_day_of_week(time_s)
+
+    occupied = is_occupied_simple_hydronic(time_s)
+    lower_c, upper_c = get_comfort_bounds(time_s)
+
+    tz_nz_c = k_to_c(safe_get(payload, ZONE_NZ_KEY, np.nan))
+    tz_sz_c = k_to_c(safe_get(payload, ZONE_SZ_KEY, np.nan))
+
+    zone_values = [tz_nz_c, tz_sz_c]
+    zone_avg = float(np.nanmean(zone_values))
+    zone_max = float(np.nanmax(zone_values))
+    zone_min = float(np.nanmin(zone_values))
+
+    hot_discomfort = sum(max(0.0, t - upper_c) ** 2 for t in zone_values if not np.isnan(t))
+    cold_discomfort = sum(max(0.0, lower_c - t) ** 2 for t in zone_values if not np.isnan(t))
+    total_discomfort = hot_discomfort + cold_discomfort
+
+    exceed_upper = int(zone_max > upper_c)
+    exceed_lower = int(zone_min < lower_c)
+
+    cooling_power_w = get_power_sum(payload, COOLING_POWER_KEYS)
+    heating_power_w = get_power_sum(payload, HEATING_POWER_KEYS)
+    fan_power_w = get_power_sum(payload, FAN_POWER_KEYS)
+    total_power_w = get_power_sum(payload, ALL_POWER_KEYS)
+
+    energy_kwh = total_power_w * STEP / 3600.0 / 1000.0
+    cooling_energy_kwh = cooling_power_w * STEP / 3600.0 / 1000.0
+    heating_energy_kwh = heating_power_w * STEP / 3600.0 / 1000.0
+    fan_energy_kwh = fan_power_w * STEP / 3600.0 / 1000.0
+
+    try:
+        price_features = base.get_price_features(
+            time_s,
+            PRICE_TIMES,
+            PRICE_VALUES,
+        )
+        electricity_price = price_features["electricity_price"]
+        high_price_flag = price_features["high_price_flag"]
+    except Exception:
+        electricity_price = 0.0
+        high_price_flag = 0
+
+    electricity_cost = energy_kwh * electricity_price
+
+    row = {
+        "case": "9_2_no_hvac_free_floating_14days",
+        "policy_type": "no_hvac",
+
+        "step": step_i,
+        "elapsed_day": step_i // 96 + 1,
+        "elapsed_hour": step_i * STEP / 3600.0,
+
+        "time_s": time_s,
+        "day_of_week": dow,
+        "hour_of_day": hour,
+        "occupied": int(occupied),
+
+        "TZon_North_C": tz_nz_c,
+        "TZon_South_C": tz_sz_c,
+        "zone_temp_avg_C": zone_avg,
+        "zone_temp_max_C": zone_max,
+        "zone_temp_min_C": zone_min,
+
+        "comfort_lower_C": lower_c,
+        "comfort_upper_C": upper_c,
+        "temp_discomfort_K2": total_discomfort,
+        "hot_discomfort_K2": hot_discomfort,
+        "cold_discomfort_K2": cold_discomfort,
+        "comfort_violation": int(total_discomfort > 0),
+        "exceed_upper": exceed_upper,
+        "exceed_lower": exceed_lower,
+
+        "cooling_power_W": cooling_power_w,
+        "heating_power_W": heating_power_w,
+        "fan_power_W": fan_power_w,
+        "total_hvac_power_W": total_power_w,
+
+        "energy_kWh": energy_kwh,
+        "cooling_energy_kWh": cooling_energy_kwh,
+        "heating_energy_kWh": heating_energy_kwh,
+        "fan_energy_kWh": fan_energy_kwh,
+
+        "electricity_price": electricity_price,
+        "electricity_cost": electricity_cost,
+        "high_price_flag": high_price_flag,
+
+        "TProCoo_supply_C": k_to_c(safe_get(payload, "heating_cooling_reaTSupProCoo_y", np.nan)),
+        "TProCoo_return_C": k_to_c(safe_get(payload, "heating_cooling_reaTRetProCoo_y", np.nan)),
+        "TAhuSup_North_C": k_to_c(safe_get(payload, "ventilation_reaTSupAhuNz_y", np.nan)),
+        "TAhuSup_South_C": k_to_c(safe_get(payload, "ventilation_reaTSupAhuSz_y", np.nan)),
+        "TAhuRet_North_C": k_to_c(safe_get(payload, "ventilation_reaTRetAhuNz_y", np.nan)),
+        "TAhuRet_South_C": k_to_c(safe_get(payload, "ventilation_reaTRetAhuSz_y", np.nan)),
+
+        "outdoor_temp_C": k_to_c(safe_get(payload, "weaSta_reaWeaTDryBul_y", np.nan)),
+        "wetbulb_temp_C": k_to_c(safe_get(payload, "weaSta_reaWeaTWetBul_y", np.nan)),
+        "solar_global_W_m2": safe_get(payload, "weaSta_reaWeaHGloHor_y", np.nan),
+        "relative_humidity": safe_get(payload, "weaSta_reaWeaRelHum_y", np.nan),
+        "wind_speed_m_s": safe_get(payload, "weaSta_reaWeaWinSpe_y", np.nan),
+    }
+
+    # Detailed power outputs
+    for k in ALL_POWER_KEYS:
+        row[k] = safe_get(payload, k, np.nan)
+
+    return row
+
+
+# ============================================================
+# Summaries
+# ============================================================
+def summarize(df):
+    g = df.copy()
+    occ = g[g["occupied"] == 1]
+    unocc = g[g["occupied"] == 0]
+    high = g[g["high_price_flag"] == 1]
+
+    def s(frame, col):
+        return frame[col].sum() if len(frame) and col in frame.columns else 0.0
+
+    def m(frame, col):
+        return frame[col].mean() if len(frame) and col in frame.columns else np.nan
+
+    def mx(frame, col):
+        return frame[col].max() if len(frame) and col in frame.columns else np.nan
+
+    def mn(frame, col):
+        return frame[col].min() if len(frame) and col in frame.columns else np.nan
+
+    summary = pd.DataFrame([{
+        "case": "9_2_no_hvac_free_floating_14days",
+        "start_time_s": START_TIME_S,
+        "warmup_period_s": WARMUP_PERIOD_S,
+        "duration_days": N_DAYS,
+        "total_steps": len(g),
+
+        "total_energy_kWh": s(g, "energy_kWh"),
+        "total_electricity_cost": s(g, "electricity_cost"),
+        "high_price_energy_kWh": s(high, "energy_kWh"),
+        "high_price_electricity_cost": s(high, "electricity_cost"),
+
+        "total_cooling_energy_kWh": s(g, "cooling_energy_kWh"),
+        "total_heating_energy_kWh": s(g, "heating_energy_kWh"),
+        "total_fan_energy_kWh": s(g, "fan_energy_kWh"),
+
+        "mean_total_hvac_power_W": m(g, "total_hvac_power_W"),
+        "max_total_hvac_power_W": mx(g, "total_hvac_power_W"),
+        "mean_cooling_power_W": m(g, "cooling_power_W"),
+        "mean_fan_power_W": m(g, "fan_power_W"),
+
+        "total_discomfort": s(g, "temp_discomfort_K2"),
+        "occupied_discomfort": s(occ, "temp_discomfort_K2"),
+        "occupied_hot_discomfort": s(occ, "hot_discomfort_K2"),
+        "occupied_cold_discomfort": s(occ, "cold_discomfort_K2"),
+        "occupied_violation_hours": s(occ, "comfort_violation") * STEP / 3600.0,
+        "occupied_over_upper_hours": s(occ, "exceed_upper") * STEP / 3600.0,
+        "occupied_below_lower_hours": s(occ, "exceed_lower") * STEP / 3600.0,
+
+        "unoccupied_discomfort": s(unocc, "temp_discomfort_K2"),
+        "unoccupied_violation_hours": s(unocc, "comfort_violation") * STEP / 3600.0,
+        "unoccupied_over_upper_hours": s(unocc, "exceed_upper") * STEP / 3600.0,
+        "unoccupied_below_lower_hours": s(unocc, "exceed_lower") * STEP / 3600.0,
+
+        "occupied_mean_zone_temp_C": m(occ, "zone_temp_avg_C"),
+        "occupied_max_zone_temp_C": mx(occ, "zone_temp_max_C"),
+        "occupied_min_zone_temp_C": mn(occ, "zone_temp_min_C"),
+
+        "unoccupied_mean_zone_temp_C": m(unocc, "zone_temp_avg_C"),
+        "unoccupied_max_zone_temp_C": mx(unocc, "zone_temp_max_C"),
+        "unoccupied_min_zone_temp_C": mn(unocc, "zone_temp_min_C"),
+
+        "all_day_mean_zone_temp_C": m(g, "zone_temp_avg_C"),
+        "all_day_max_zone_temp_C": mx(g, "zone_temp_max_C"),
+        "all_day_min_zone_temp_C": mn(g, "zone_temp_min_C"),
+
+        "north_zone_max_C": mx(g, "TZon_North_C"),
+        "south_zone_max_C": mx(g, "TZon_South_C"),
+        "north_zone_mean_C": m(g, "TZon_North_C"),
+        "south_zone_mean_C": m(g, "TZon_South_C"),
+
+        "outdoor_temp_mean_C": m(g, "outdoor_temp_C"),
+        "outdoor_temp_max_C": mx(g, "outdoor_temp_C"),
+        "outdoor_temp_min_C": mn(g, "outdoor_temp_C"),
+        "solar_global_max_W_m2": mx(g, "solar_global_W_m2"),
+    }])
+
+    return summary
+
+
+def summarize_daily(df):
+    rows = []
+
+    for day, g in df.groupby("elapsed_day"):
+        occ = g[g["occupied"] == 1]
+        unocc = g[g["occupied"] == 0]
+
+        rows.append({
+            "case": "9_2_no_hvac_free_floating_14days",
+            "elapsed_day": day,
+
+            "total_energy_kWh": g["energy_kWh"].sum(),
+            "total_electricity_cost": g["electricity_cost"].sum(),
+
+            "occupied_discomfort": occ["temp_discomfort_K2"].sum() if len(occ) else 0.0,
+            "occupied_violation_hours": occ["comfort_violation"].sum() * STEP / 3600.0 if len(occ) else 0.0,
+            "occupied_over_upper_hours": occ["exceed_upper"].sum() * STEP / 3600.0 if len(occ) else 0.0,
+            "occupied_below_lower_hours": occ["exceed_lower"].sum() * STEP / 3600.0 if len(occ) else 0.0,
+
+            "unoccupied_discomfort": unocc["temp_discomfort_K2"].sum() if len(unocc) else 0.0,
+            "unoccupied_violation_hours": unocc["comfort_violation"].sum() * STEP / 3600.0 if len(unocc) else 0.0,
+            "unoccupied_over_upper_hours": unocc["exceed_upper"].sum() * STEP / 3600.0 if len(unocc) else 0.0,
+            "unoccupied_below_lower_hours": unocc["exceed_lower"].sum() * STEP / 3600.0 if len(unocc) else 0.0,
+
+            "occupied_mean_zone_temp_C": occ["zone_temp_avg_C"].mean() if len(occ) else np.nan,
+            "occupied_max_zone_temp_C": occ["zone_temp_max_C"].max() if len(occ) else np.nan,
+            "occupied_min_zone_temp_C": occ["zone_temp_min_C"].min() if len(occ) else np.nan,
+
+            "unoccupied_mean_zone_temp_C": unocc["zone_temp_avg_C"].mean() if len(unocc) else np.nan,
+            "unoccupied_max_zone_temp_C": unocc["zone_temp_max_C"].max() if len(unocc) else np.nan,
+            "unoccupied_min_zone_temp_C": unocc["zone_temp_min_C"].min() if len(unocc) else np.nan,
+
+            "all_day_max_zone_temp_C": g["zone_temp_max_C"].max(),
+            "all_day_min_zone_temp_C": g["zone_temp_min_C"].min(),
+
+            "outdoor_temp_max_C": g["outdoor_temp_C"].max(),
+            "outdoor_temp_min_C": g["outdoor_temp_C"].min(),
+            "solar_global_max_W_m2": g["solar_global_W_m2"].max(),
+
+            "mean_total_hvac_power_W": g["total_hvac_power_W"].mean(),
+            "max_total_hvac_power_W": g["total_hvac_power_W"].max(),
+        })
+
+    return pd.DataFrame(rows)
+
+
+# ============================================================
+# Main
+# ============================================================
+def main():
+    print("\n====================================================")
+    print("9-2: No HVAC / free-floating 14-day baseline")
+    print("Testcase:", TESTCASE_NAME)
+    print("Start time:", START_TIME_S)
+    print("Warmup:", WARMUP_PERIOD_S)
+    print("Duration:", N_DAYS, "days")
+    print("Steps:", N_STEPS)
+    print("====================================================")
+
+    if base.RESET_BOPTEST_BEFORE_SELECT:
+        base.reset_boptest_services()
+
+    if not base.wait_api_ready(timeout_s=60):
+        raise RuntimeError("BOPTEST API is not ready.")
+
+    testid = select_testcase(max_retries=1)
+    print("testid =", testid)
+
+    set_step(testid)
+
+    inputs_meta = get_inputs_metadata(testid)
+    input_check = check_input_keys(inputs_meta)
+
+    print("\nInput check:")
+    print(input_check[["u_key", "u_key_exists", "activate_key_exists"]].to_string(index=False))
+
+    # Price forecast
+    global PRICE_TIMES, PRICE_VALUES
+    try:
+        first_payload = initialize_case(testid)
+        PRICE_TIMES, PRICE_VALUES, _, price_point_name = base.prepare_price_series(
+            testid=testid,
+            start_time_s=first_payload["time"],
+        )
+        print("Using price point:", price_point_name)
+    except Exception as e:
+        print("[WARN] price forecast failed, use zero price:", e)
+        PRICE_TIMES = np.arange(START_TIME_S, START_TIME_S + N_STEPS * STEP + STEP, STEP)
+        PRICE_VALUES = np.zeros_like(PRICE_TIMES, dtype=float)
+
+    # Re-initialize before official run
+    payload = initialize_case(testid)
+
+    no_hvac_payload_full = build_no_hvac_payload()
+    no_hvac_payload, missing = filter_payload_by_inputs(no_hvac_payload_full, inputs_meta)
+
+    print("\nNo-HVAC payload full size:", len(no_hvac_payload_full))
+    print("No-HVAC payload filtered size:", len(no_hvac_payload))
+    if missing:
+        print("[WARN] Missing input keys removed from payload:")
+        for k in missing[:80]:
+            print(" ", k)
+
+    rows = []
+
+    for i in range(N_STEPS):
+        payload = advance_case(testid, no_hvac_payload)
+        row = extract_row(payload, i)
+        rows.append(row)
+
+        if i % 96 == 0:
+            print(
+                f"day={row['elapsed_day']:02d}, "
+                f"dow={row['day_of_week']}, "
+                f"hour={row['hour_of_day']:.1f}, "
+                f"occ={row['occupied']}, "
+                f"Tout={row['outdoor_temp_C']:.2f}C, "
+                f"TN={row['TZon_North_C']:.2f}C, "
+                f"TS={row['TZon_South_C']:.2f}C, "
+                f"Tmax={row['zone_temp_max_C']:.2f}C, "
+                f"Ptot={row['total_hvac_power_W']:.1f}W, "
+                f"dis={row['temp_discomfort_K2']:.2f}"
+            )
+
+        if i > 0 and i % 96 == 0:
+            pd.DataFrame(rows).to_csv(OUT_DETAIL, index=False, encoding="utf-8-sig")
+
+    df = pd.DataFrame(rows)
+    summary = summarize(df)
+    daily = summarize_daily(df)
+
+    df.to_csv(OUT_DETAIL, index=False, encoding="utf-8-sig")
+    summary.to_csv(OUT_SUMMARY, index=False, encoding="utf-8-sig")
+    daily.to_csv(OUT_DAILY, index=False, encoding="utf-8-sig")
+
+    print("\n====================================================")
+    print("9-2 no-HVAC 14-day baseline finished.")
+    print("Saved files:")
+    print(OUT_DETAIL)
+    print(OUT_SUMMARY)
+    print(OUT_DAILY)
+    print(OUT_INPUT_CHECK)
+    print("====================================================")
+
+    pd.set_option("display.max_columns", None)
+    pd.set_option("display.width", 360)
+
+    print("\nSummary:")
+    print(summary.T)
+
+    print("\nDaily summary:")
+    print(daily.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
